@@ -56,7 +56,7 @@ function escapeHtml(s) {
 }
 
 /* ===================== Storage ===================== */
-const KEYS = { categories: 'gf.categories', cards: 'gf.cards', transactions: 'gf.transactions', installments: 'gf.installments', forecasts: 'gf.forecasts' };
+const KEYS = { categories: 'gf.categories', cards: 'gf.cards', transactions: 'gf.transactions', installments: 'gf.installments', forecasts: 'gf.forecasts', cardLoads: 'gf.cardLoads' };
 function load(key) { try { return JSON.parse(localStorage.getItem(key)) || []; } catch { return []; } }
 function save(key, arr) { localStorage.setItem(key, JSON.stringify(arr)); }
 
@@ -95,6 +95,7 @@ const state = {
   transactions: [],
   installments: [],
   forecasts: [],
+  cardLoads: [], // cargas de cartões de benefício (Pluxee, Alelo...): {id, cardId, date, amount, description}
   sheet: null, // {type: 'transaction'|'card'|'category'|'forecast', data: {...}}
   catTypeFilter: 'expense',
   openCardId: null,
@@ -120,6 +121,7 @@ function loadState() {
   state.transactions = load(KEYS.transactions);
   state.installments = load(KEYS.installments);
   state.forecasts = load(KEYS.forecasts);
+  state.cardLoads = load(KEYS.cardLoads);
   // Migração: contas previstas antigas não tinham mês (eram uma lista única).
   // Associa o que já existia ao mês atual, que é como elas já apareciam na tela.
   let migrated = false;
@@ -149,6 +151,7 @@ function persistLocalOnly() {
   save(KEYS.transactions, state.transactions);
   save(KEYS.installments, state.installments);
   save(KEYS.forecasts, state.forecasts);
+  save(KEYS.cardLoads, state.cardLoads);
 }
 function persist() {
   persistLocalOnly();
@@ -189,6 +192,7 @@ function attachRemoteSync(uid) {
       state.transactions = remote.transactions || state.transactions;
       state.installments = remote.installments || state.installments;
       state.forecasts = remote.forecasts || state.forecasts;
+      state.cardLoads = remote.cardLoads || state.cardLoads;
       localStorage.setItem('gf.updatedAt', String(remote.updatedAt || 0));
       persistLocalOnly();
       render();
@@ -208,6 +212,7 @@ function pushToRemote(immediate) {
       categories: state.categories, cards: state.cards,
       transactions: state.transactions, installments: state.installments,
       forecasts: state.forecasts,
+      cardLoads: state.cardLoads,
       updatedAt,
     });
   };
@@ -251,6 +256,7 @@ function generateInstallments(tx) {
   if (tx.paymentMethod !== 'credito') return [];
   const n = Math.max(1, tx.installmentsCount || 1);
   const card = cardById(tx.cardId);
+  if (isCargaCard(card)) return []; // cartão de carga não tem fatura
   const purchase = new Date(tx.date + 'T00:00:00');
   let firstOffset = 1;
   if (card && card.closingDay) {
@@ -382,6 +388,29 @@ function categoryBudgetBreakdown(monthKey) {
       return b.budgetPct - a.budgetPct;
     });
 }
+// Cartão de carga (benefício): recebe uma carga mensal e o consumo abate o saldo.
+// Enquanto o usuário não escolher o tipo explicitamente, Pluxee e Alelo já são
+// tratados como cartões de carga pelo nome.
+function isCargaCard(card) {
+  return !!card && (card.tipo === 'carga' || (card.tipo === undefined && /pluxee|alelo/i.test(card.name || '')));
+}
+// Saldo é acumulado: o que sobra de um mês passa para o seguinte.
+function cardMonthSummary(cardId, monthKey) {
+  const r2 = n => Math.round(n * 100) / 100;
+  const mk = date => date.slice(0, 7);
+  const sum = (arr, f) => arr.reduce((a, x) => a + f(x), 0);
+  const loads = state.cardLoads.filter(l => l.cardId === cardId);
+  const spend = state.transactions.filter(t => t.cardId === cardId && t.type === 'expense');
+  const loadsMonth = loads.filter(l => mk(l.date) === monthKey).sort((a, b) => b.date.localeCompare(a.date));
+  const spendMonth = spend.filter(t => mk(t.date) === monthKey).sort((a, b) => b.date.localeCompare(a.date) || (b.createdAt || 0) - (a.createdAt || 0));
+  const inicial = r2(sum(loads.filter(l => mk(l.date) < monthKey), l => l.amount) - sum(spend.filter(t => mk(t.date) < monthKey), netAmount));
+  const carga = r2(sum(loadsMonth, l => l.amount));
+  const consumo = r2(sum(spendMonth, netAmount));
+  return { inicial, carga, consumo, final: r2(inicial + carga - consumo), loads: loadsMonth, txs: spendMonth };
+}
+function cardBalance(cardId) {
+  return cardMonthSummary(cardId, currentMonthKey()).final;
+}
 function cardCommitted(cardId) {
   // soma das parcelas futuras (a partir do mês atual) já registradas para esse cartão
   const cur = currentMonthKey();
@@ -429,7 +458,8 @@ function render() {
 
 function renderTopbar() {
   const titles = { home: 'Início', lancamentos: 'Lançamentos', cartoes: 'Cartões', categorias: 'Categorias', previsao: 'Previsão', conta: 'Conta' };
-  const showMonth = state.tab === 'home' || state.tab === 'previsao' || (state.tab === 'lancamentos' && !state.lancAllMonths);
+  const showMonth = state.tab === 'home' || state.tab === 'previsao' || (state.tab === 'lancamentos' && !state.lancAllMonths)
+    || (state.tab === 'cartoes' && state.openCardId && isCargaCard(cardById(state.openCardId)));
   return `
   <div class="topbar">
     <h1>${titles[state.tab]}</h1>
@@ -620,6 +650,45 @@ function renderCartoes() {
   if (state.openCardId) {
     const card = cardById(state.openCardId);
     if (!card) { state.openCardId = null; }
+    else if (isCargaCard(card)) {
+      const s = cardMonthSummary(card.id, state.month);
+      const dd = d => d.slice(8) + '/' + d.slice(5, 7);
+      return `
+      <section class="view">
+        <button class="btn secondary" data-action="close-card-detail" style="margin-bottom:14px">‹ Voltar</button>
+        <div class="ccard" style="background:${card.color}">
+          <div class="ccard-name">${escapeHtml(card.name)}</div>
+          <div class="ccard-sub">Cartão de carga${card.monthlyLoad ? ' · carga mensal ' + fmtMoney(card.monthlyLoad) : ''}</div>
+          <div class="ccard-total-label">Saldo ao fim de ${monthLabel(state.month)}</div>
+          <div class="ccard-total">${fmtMoney(s.final)}</div>
+        </div>
+        <div class="card" style="padding:0">
+          <div class="invoice-row"><div class="m">Saldo anterior</div><div class="v">${fmtMoney(s.inicial)}</div></div>
+          <div class="invoice-row"><div class="m">+ Carga do mês</div><div class="v" style="color:var(--income)">${fmtMoney(s.carga)}</div></div>
+          <div class="invoice-row"><div class="m">− Consumo do mês</div><div class="v" style="color:var(--expense)">${fmtMoney(s.consumo)}</div></div>
+        </div>
+
+        <div class="section-title">Cargas do mês</div>
+        ${s.loads.length === 0 ? `<div class="hint">Nenhuma carga lançada neste mês.</div>` : `<div class="tx-list">${s.loads.map(l => `
+          <div class="tx-row" data-action="edit-card-load" data-id="${l.id}">
+            <div class="tx-icon" style="background:var(--income-soft);color:var(--income)">💰</div>
+            <div class="tx-mid">
+              <div class="tx-desc">${escapeHtml(l.description || 'Carga')}</div>
+              <div class="tx-sub">${dd(l.date)}</div>
+            </div>
+            <div class="tx-amount income">+${fmtMoney(l.amount)}</div>
+          </div>`).join('')}</div>`}
+        <button class="btn secondary" data-action="open-add-card-load" data-card-id="${card.id}" style="margin-top:14px">+ Lançar carga</button>
+
+        <div class="section-title">Consumo do mês</div>
+        ${s.txs.length === 0 ? `<div class="hint">Nenhum consumo neste mês.</div>` : `<div class="tx-list">${s.txs.map(renderTxRow).join('')}</div>`}
+
+        <div class="btn-row" style="margin-top:20px">
+          <button class="btn secondary" data-action="edit-card" data-id="${card.id}">Editar</button>
+          <button class="btn danger" data-action="delete-card" data-id="${card.id}">Excluir</button>
+        </div>
+      </section>`;
+    }
     else {
       const invoices = cardInvoices(card.id, 6);
       return `
@@ -650,7 +719,14 @@ function renderCartoes() {
   }
   return `
   <section class="view">
-    ${state.cards.length === 0 ? emptyState('💳', 'Nenhum cartão', 'Adicione um cartão para acompanhar as faturas.') : state.cards.map(c => `
+    ${state.cards.length === 0 ? emptyState('💳', 'Nenhum cartão', 'Adicione um cartão para acompanhar as faturas.') : state.cards.map(c => isCargaCard(c) ? `
+      <div class="ccard" style="background:${c.color}" data-action="open-card-detail" data-id="${c.id}">
+        <div class="ccard-name">${escapeHtml(c.name)}</div>
+        <div class="ccard-sub">Cartão de carga${c.monthlyLoad ? ' · carga mensal ' + fmtMoney(c.monthlyLoad) : ''}</div>
+        <div class="ccard-total-label">Saldo disponível</div>
+        <div class="ccard-total">${fmtMoney(cardBalance(c.id))}</div>
+      </div>
+    ` : `
       <div class="ccard" style="background:${c.color}" data-action="open-card-detail" data-id="${c.id}">
         <div class="ccard-name">${escapeHtml(c.name)}</div>
         <div class="ccard-sub">Fecha dia ${c.closingDay || '—'} · Vence dia ${c.dueDay || '—'}</div>
@@ -907,6 +983,7 @@ function renderSheet() {
   else if (s.type === 'category-detail') body = categoryDetailSheetBody(s.data);
   else if (s.type === 'previsao-category-detail') body = previsaoCategoryDetailSheetBody(s.data);
   else if (s.type === 'lanc-filter') body = lancFilterSheetBody();
+  else if (s.type === 'card-load') body = cardLoadSheetBody(s.data);
   return `
   <div class="sheet-overlay" data-action="close-sheet-overlay">
     <div class="sheet" data-action="noop">
@@ -996,13 +1073,26 @@ function cardSheetBody(d) {
     <input id="f-cname" type="text" placeholder="Ex: Nubank" value="${escapeHtml(d.name || '')}">
   </div>
   <div class="field">
+    <label>Tipo</label>
+    <div class="toggle-2">
+      <button type="button" class="${d.tipo !== 'carga' ? 'active' : ''}" data-action="card-set-tipo" data-val="credito">Crédito</button>
+      <button type="button" class="${d.tipo === 'carga' ? 'active' : ''}" data-action="card-set-tipo" data-val="carga">Carga (benefício)</button>
+    </div>
+  </div>
+  ${d.tipo === 'carga' ? `
+  <div class="field">
+    <label>Carga mensal (valor padrão)</label>
+    <input class="amount-input" id="f-monthly" type="text" inputmode="numeric" placeholder="0,00" value="${toMaskedAmount(d.monthlyLoad)}">
+    <div class="hint">Preenche o valor ao lançar a carga de cada mês. O consumo no cartão abate o saldo.</div>
+  </div>` : `
+  <div class="field">
     <label>Dia de fechamento</label>
     <input id="f-closing" type="number" min="1" max="31" value="${d.closingDay || ''}">
   </div>
   <div class="field">
     <label>Dia de vencimento</label>
     <input id="f-due" type="number" min="1" max="31" value="${d.dueDay || ''}">
-  </div>
+  </div>`}
   <div class="field">
     <label>Cor</label>
     <div class="color-grid">
@@ -1011,6 +1101,30 @@ function cardSheetBody(d) {
   </div>
   <button class="btn" data-action="save-card">Salvar</button>
   <button class="close-x" data-action="close-sheet">✕</button>
+  `;
+}
+
+function cardLoadSheetBody(d) {
+  const card = cardById(d.cardId);
+  const isEdit = !!d.id;
+  return `
+  <h2>${isEdit ? 'Editar carga' : 'Lançar carga'}</h2>
+  <div class="hint" style="margin-top:-8px;margin-bottom:14px">${escapeHtml(card ? card.name : '')}</div>
+  <div class="field">
+    <label>Valor da carga</label>
+    <input class="amount-input" id="f-amount" type="text" inputmode="numeric" placeholder="0,00" value="${toMaskedAmount(d.amount)}">
+  </div>
+  <div class="field">
+    <label>Data</label>
+    <input id="f-date" type="date" value="${d.date}">
+  </div>
+  <div class="field">
+    <label>Descrição (opcional)</label>
+    <input id="f-desc" type="text" placeholder="Ex: Carga do mês" value="${escapeHtml(d.description || '')}">
+  </div>
+  <button class="btn" data-action="save-card-load">Salvar</button>
+  ${isEdit ? `<button class="btn danger" data-action="delete-card-load" data-id="${d.id}" style="margin-top:10px">Excluir</button>` : ''}
+  <button class="close-x" data-action="close-sheet" aria-label="Fechar">✕</button>
   `;
 }
 
@@ -1060,7 +1174,7 @@ function afterRender() {}
 
 app.addEventListener('click', onClick);
 app.addEventListener('input', e => {
-  if (e.target.id === 'f-amount' || e.target.id === 'f-reimbursed') e.target.value = formatAmountDigits(e.target.value);
+  if (e.target.id === 'f-amount' || e.target.id === 'f-reimbursed' || e.target.id === 'f-monthly') e.target.value = formatAmountDigits(e.target.value);
 });
 
 // Antes de qualquer clique que possa disparar um re-render, guarda o que já
@@ -1073,7 +1187,7 @@ function syncSheetInputs() {
     'f-amount': 'amount', 'f-desc': 'description', 'f-date': 'date',
     'f-cname': 'name', 'f-closing': 'closingDay', 'f-due': 'dueDay',
     'f-catname': 'name', 'f-installments': 'installmentsCount', 'f-dueday': 'dueDay',
-    'f-import-json': 'text', 'f-reimbursed': 'reimbursedAmount',
+    'f-import-json': 'text', 'f-reimbursed': 'reimbursedAmount', 'f-monthly': 'monthlyLoad',
   };
   for (const [id, key] of Object.entries(fields)) {
     const el = document.getElementById(id);
@@ -1143,6 +1257,7 @@ function onClick(e) {
         if (!d.cardId) { alert('Escolha o cartão.'); return; }
         const inst = document.getElementById('f-installments');
         d.installmentsCount = Math.max(1, parseInt(inst.value, 10) || 1);
+        if (isCargaCard(cardById(d.cardId))) d.installmentsCount = 1;
       }
       const reimbursedEl = document.getElementById('f-reimbursed');
       const reimbursedAmount = reimbursedEl ? (parseMaskedAmount(reimbursedEl.value) || 0) : 0;
@@ -1174,19 +1289,30 @@ function onClick(e) {
       break;
 
     case 'open-add-card':
-      state.sheet = { type: 'card', data: { color: CARD_COLORS[0] } };
+      state.sheet = { type: 'card', data: { color: CARD_COLORS[0], tipo: 'credito' } };
       render();
       break;
     case 'card-set-color':
       d.color = el.dataset.val;
       render();
       break;
+    case 'card-set-tipo':
+      d.tipo = el.dataset.val;
+      render();
+      break;
     case 'save-card': {
       const name = document.getElementById('f-cname').value.trim();
       if (!name) { alert('Informe o nome do cartão.'); return; }
-      const closingDay = parseInt(document.getElementById('f-closing').value, 10) || null;
-      const dueDay = parseInt(document.getElementById('f-due').value, 10) || null;
-      const card = { id: d.id || uid(), name, closingDay, dueDay, color: d.color || CARD_COLORS[0] };
+      const tipo = d.tipo === 'carga' ? 'carga' : 'credito';
+      const closingEl = document.getElementById('f-closing');
+      const dueEl = document.getElementById('f-due');
+      const monthlyEl = document.getElementById('f-monthly');
+      const card = {
+        id: d.id || uid(), name, tipo, color: d.color || CARD_COLORS[0],
+        closingDay: tipo === 'credito' && closingEl ? (parseInt(closingEl.value, 10) || null) : null,
+        dueDay: tipo === 'credito' && dueEl ? (parseInt(dueEl.value, 10) || null) : null,
+        monthlyLoad: tipo === 'carga' && monthlyEl ? (parseMaskedAmount(monthlyEl.value) || null) : null,
+      };
       const idx = state.cards.findIndex(c => c.id === card.id);
       if (idx >= 0) state.cards[idx] = card; else state.cards.push(card);
       persist();
@@ -1196,9 +1322,48 @@ function onClick(e) {
     }
     case 'edit-card': {
       const card = cardById(el.dataset.id);
-      if (card) { state.sheet = { type: 'card', data: { ...card } }; render(); }
+      if (card) { state.sheet = { type: 'card', data: { ...card, tipo: isCargaCard(card) ? 'carga' : 'credito' } }; render(); }
       break;
     }
+    case 'open-add-card-load': {
+      const card = cardById(el.dataset.cardId);
+      if (!card) break;
+      state.sheet = { type: 'card-load', data: {
+        cardId: card.id,
+        date: state.month === currentMonthKey() ? todayISO() : state.month + '-01',
+        amount: card.monthlyLoad || undefined,
+      } };
+      render();
+      break;
+    }
+    case 'edit-card-load': {
+      const l = state.cardLoads.find(x => x.id === el.dataset.id);
+      if (l) { state.sheet = { type: 'card-load', data: { ...l } }; render(); }
+      break;
+    }
+    case 'save-card-load': {
+      const amount = parseMaskedAmount(document.getElementById('f-amount').value);
+      const date = document.getElementById('f-date').value;
+      const description = document.getElementById('f-desc').value.trim();
+      if (!amount || amount <= 0) { alert('Informe o valor da carga.'); return; }
+      if (!date) { alert('Informe a data.'); return; }
+      const load = { id: d.id || uid(), cardId: d.cardId, date, amount, description };
+      const idx = state.cardLoads.findIndex(x => x.id === load.id);
+      if (idx >= 0) state.cardLoads[idx] = load; else state.cardLoads.push(load);
+      persist();
+      state.sheet = null;
+      state.month = monthKeyOf(date);
+      render();
+      break;
+    }
+    case 'delete-card-load':
+      if (confirm('Excluir esta carga?')) {
+        state.cardLoads = state.cardLoads.filter(x => x.id !== el.dataset.id);
+        persist();
+        state.sheet = null;
+        render();
+      }
+      break;
     case 'open-card-detail':
       state.openCardId = el.dataset.id;
       render();
@@ -1212,6 +1377,7 @@ function onClick(e) {
         const id = el.dataset.id;
         state.cards = state.cards.filter(c => c.id !== id);
         state.installments = state.installments.filter(i => i.cardId !== id);
+        state.cardLoads = state.cardLoads.filter(l => l.cardId !== id);
         persist();
         state.openCardId = null;
         render();
