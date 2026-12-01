@@ -129,6 +129,18 @@ function loadState() {
     if (!f.month) { f.month = currentMonthKey(); migrated = true; }
   }
   if (migrated) persistLocalOnly();
+  if (syncInstallments()) persistLocalOnly();
+}
+// As parcelas são derivadas dos lançamentos. Se as gravadas divergem do que a
+// regra atual geraria (ex.: foram calculadas quando o fechamento ainda entrava na conta, ou
+// em compras num cartão que depois virou "carga"), recalcula tudo.
+function syncInstallments() {
+  const expected = state.transactions.filter(t => cardById(t.cardId)).flatMap(generateInstallments);
+  const key = i => [i.transactionId, i.number, i.dueMonth, i.amount.toFixed(2)].join('|');
+  const a = expected.map(key).sort().join(), b = state.installments.map(key).sort().join();
+  if (a === b) return false;
+  state.installments = expected;
+  return true;
 }
 // Se o mês ainda não tem nenhuma conta prevista própria, copia as do mês
 // anterior mais recente que tiver — assim cada mês "nasce" com o mesmo
@@ -193,6 +205,7 @@ function attachRemoteSync(uid) {
       state.installments = remote.installments || state.installments;
       state.forecasts = remote.forecasts || state.forecasts;
       state.cardLoads = remote.cardLoads || state.cardLoads;
+      syncInstallments();
       localStorage.setItem('gf.updatedAt', String(remote.updatedAt || 0));
       persistLocalOnly();
       render();
@@ -258,15 +271,14 @@ function generateInstallments(tx) {
   const card = cardById(tx.cardId);
   if (isCargaCard(card)) return []; // cartão de carga não tem fatura
   const purchase = new Date(tx.date + 'T00:00:00');
-  let firstOffset = 1;
-  if (card && card.closingDay) {
-    firstOffset = purchase.getDate() <= card.closingDay ? 1 : 2;
-  }
+  // Só a data da compra importa: o dia de fechamento do cartão é meramente
+  // informativo. Tudo que é comprado num mês vence a partir do mês seguinte,
+  // uma parcela por mês.
   const base = Math.floor((tx.amount / n) * 100) / 100;
   const remainder = Math.round((tx.amount - base * n) * 100) / 100;
   const out = [];
   for (let i = 1; i <= n; i++) {
-    const due = new Date(purchase.getFullYear(), purchase.getMonth() + firstOffset + (i - 1), 1);
+    const due = new Date(purchase.getFullYear(), purchase.getMonth() + i, 1);
     const amount = i === n ? Math.round((base + remainder) * 100) / 100 : base;
     out.push({
       id: uid(),
@@ -1086,8 +1098,9 @@ function cardSheetBody(d) {
     <div class="hint">Preenche o valor ao lançar a carga de cada mês. O consumo no cartão abate o saldo.</div>
   </div>` : `
   <div class="field">
-    <label>Dia de fechamento</label>
+    <label>Dia de fechamento (informativo)</label>
     <input id="f-closing" type="number" min="1" max="31" value="${d.closingDay || ''}">
+    <div class="hint">Só para consulta: não altera nenhum cálculo. O que vale é a data da compra.</div>
   </div>
   <div class="field">
     <label>Dia de vencimento</label>
