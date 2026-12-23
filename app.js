@@ -453,15 +453,25 @@ function onePage(hoje = todayISO()) {
   const gasto = (de, ate) => soma(desp.filter(t => t.date >= de && t.date <= ate), netAmount);
   const seg = shiftDays(hoje, -((new Date(hoje + 'T12:00:00').getDay() + 6) % 7));
   const semana = gasto(seg, hoje), semanaAnt = gasto(shiftDays(seg, -7), shiftDays(hoje, -7));
-  // Ganho = receitas + cargas de benefício (o gasto desses cartões também entra em "Gastos do mês").
-  const ganhoDe = m => soma(state.transactions.filter(t => t.type !== 'expense' && monthKeyOf(t.date) === m), t => t.amount)
-    + soma(state.cardLoads.filter(l => monthKeyOf(l.date) === m && isCargaCard(cardById(l.cardId))), l => l.amount);
   const base = [1, 2, 3].map(n => addMonths(mes, -n)).filter(m => desp.some(t => monthKeyOf(t.date) === m));
   const media = f => base.length ? soma(base, f) / base.length : 0;
   const gastoMes = gasto(mes + '-01', hoje);
-  const ganhoMes = ganhoDe(mes);
-  // No começo do mês o ganho pode não ter entrado: vale o maior entre o lançado e a média.
-  const ganho = Math.max(ganhoMes, media(ganhoDe));
+  // Ganho = salário do mês + o que mais já entrou até hoje (outras receitas e cargas de
+  // benefício, pois o gasto desses cartões também entra em "Gastos do mês"). Nada de média:
+  // enquanto o salário não entrou todo, vale o pago no último mês em que houve salário.
+  // Férias, 13º, PLR, bônus e rescisão não se repetem, então ficam fora dessa base.
+  const receitas = state.transactions.filter(t => t.type !== 'expense');
+  const ehSalario = t => /sal[aá]rio/i.test((catById(t.categoryId) || {}).name || '')
+    && !/f[eé]rias|13\s*[ºo°]|d[eé]cimo|plr|b[oô]nus|rescis/i.test(t.description || '');
+  const salarios = receitas.filter(ehSalario);
+  const baseSalarioMes = salarios.map(t => monthKeyOf(t.date)).filter(m => m < mes).sort().pop() || null;
+  const salarioBase = soma(salarios.filter(t => monthKeyOf(t.date) === baseSalarioMes), t => t.amount);
+  const ateHoje = x => x.date >= mes + '-01' && x.date <= hoje;
+  const salarioMes = soma(salarios.filter(ateHoje), t => t.amount);
+  const outrosGanhos = soma(receitas.filter(t => ateHoje(t) && !ehSalario(t)), t => t.amount)
+    + soma(state.cardLoads.filter(l => ateHoje(l) && isCargaCard(cardById(l.cardId))), l => l.amount);
+  const ganhoEstimado = salarioBase > salarioMes;
+  const ganho = Math.max(salarioMes, salarioBase) + outrosGanhos;
   const restante = media(m => gasto(m + '-' + String(Number(dia) + 1).padStart(2, '0'), m + '-31'));
   const previsto = gastoMes + restante;
   const uso = ganho > 0 ? previsto / ganho : null;
@@ -471,7 +481,7 @@ function onePage(hoje = todayISO()) {
     const atual = g(mes + '-01', hoje), med = media(m => g(m + '-01', m + '-' + dia));
     return { category: catById(id), atual, media: med, dif: atual - med };
   }).filter(c => c.category && (c.atual || c.media)).sort((a, b) => b.dif - a.dif);
-  return { hoje, seg, mes, semana, semanaAnt, gastoMes, ganho, ganhoMes, ganhoEstimado: ganho > ganhoMes, previsto, uso, sinal, cats, base };
+  return { hoje, seg, mes, semana, semanaAnt, gastoMes, ganho, ganhoEstimado, salarioMes, salarioBase, baseSalarioMes, outrosGanhos, previsto, uso, sinal, cats, base };
 }
 const SINAIS = {
   dentro: ['🟢', 'Dentro do ganho'], atencao: ['🟡', 'Atenção: no limite'], fora: ['🔴', 'Fora do ganho'], 'sem-base': ['⚪', 'Sem histórico para projetar'],
@@ -484,7 +494,7 @@ function onePageText(o = onePage()) {
     `One page financeiro · ${brDay(o.hoje)}`,
     `Sinal: ${SINAIS[o.sinal].join(' ')}`,
     `Semana (desde ${brDay(o.seg)}): ${fmtMoney(o.semana)} · ${difMoney(o.semana - o.semanaAnt)} contra a anterior`,
-    `Mês até hoje: ${fmtMoney(o.gastoMes)} · ganho ${fmtMoney(o.ganho)}${o.ganhoEstimado ? ' (média)' : ''}`,
+    `Mês até hoje: ${fmtMoney(o.gastoMes)} · ganho ${fmtMoney(o.ganho)}${o.ganhoEstimado ? ' (salário estimado)' : ''}`,
     o.base.length ? `Previsão de fechamento: ${fmtMoney(o.previsto)}` : '',
     o.base.length && top.length ? `Acima da média: ${top.map(c => `${c.category.name} ${difMoney(c.dif)}`).join(' · ')}` : '',
   ].filter(Boolean).join('\n');
@@ -499,7 +509,7 @@ function renderOnePage() {
       <div class="divider"></div>
       <div class="row"><span class="label">Gasto do mês até hoje</span><span class="value">${fmtMoney(o.gastoMes)}</span></div>
       <div class="row"><span class="label">Previsão de fechamento</span><span class="value">${o.base.length ? fmtMoney(o.previsto) : '—'}</span></div>
-      <div class="row"><span class="label">Ganho do mês${o.ganhoEstimado ? ' (média, ainda não lançado todo)' : ''}</span><span class="value">${fmtMoney(o.ganho)}</span></div>
+      <div class="row"><span class="label">Ganho do mês${o.ganhoEstimado ? ' (salário estimado)' : ''}</span><span class="value">${fmtMoney(o.ganho)}</span></div>
       ${o.uso !== null && o.base.length ? `<div class="row"><span class="label">${o.previsto <= o.ganho ? 'Sobra prevista' : 'Falta prevista'}</span><span class="value">${fmtMoney(Math.abs(o.ganho - o.previsto))}</span></div>` : ''}
     </div>
 
@@ -518,7 +528,7 @@ function renderOnePage() {
           <span class="amount">${fmtMoney(c.atual)}${o.base.length ? ` · <span style="color:var(--${c.dif > 0 ? 'expense' : 'income'})">${difMoney(c.dif)}</span>` : ''}</span>
         </div></div>`).join('')}
     </div>
-    <div class="hint" style="margin:8px 4px">Média de ${o.base.length ? o.base.map(m => monthLabel(m).toLowerCase()).join(', ') : 'nenhum mês anterior'}. Previsão = gasto até hoje + o que costuma sair no resto do mês. Verde até 95% do ganho, amarelo até 100%. Ganho inclui as cargas de benefício. Compras no crédito contam na data da compra.</div>
+    <div class="hint" style="margin:8px 4px">Média de ${o.base.length ? o.base.map(m => monthLabel(m).toLowerCase()).join(', ') : 'nenhum mês anterior'}. Previsão = gasto até hoje + o que costuma sair no resto do mês. Verde até 95% do ganho, amarelo até 100%. Ganho = ${o.ganhoEstimado ? `salário de ${monthLabel(o.baseSalarioMes).toLowerCase()} (${fmtMoney(o.salarioBase)})` : `salário já recebido (${fmtMoney(o.salarioMes)})`} + demais entradas até hoje (${fmtMoney(o.outrosGanhos)}), com as cargas de benefício. Compras no crédito contam na data da compra.</div>
     <button class="btn" data-action="copy-onepage">Copiar resumo</button>
     <button class="btn secondary" data-action="set-tab" data-tab="home" style="margin-top:10px">Voltar ao Início</button>
   </section>`;
