@@ -438,6 +438,92 @@ function cardInvoices(cardId, count = 6) {
   }));
 }
 
+// ---------- One page da semana ----------
+// Fotografia do dia: semana (segunda até hoje) contra os mesmos dias da semana
+// anterior, e mês até hoje contra a média dos 3 meses anteriores no mesmo dia.
+function shiftDays(iso, n) {
+  const d = new Date(iso + 'T12:00:00');
+  d.setDate(d.getDate() + n);
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+}
+function onePage(hoje = todayISO()) {
+  const mes = monthKeyOf(hoje), dia = hoje.slice(8);
+  const desp = state.transactions.filter(t => t.type === 'expense' && !isOldCategory(t.categoryId));
+  const soma = (arr, f) => arr.reduce((a, x) => a + f(x), 0);
+  const gasto = (de, ate) => soma(desp.filter(t => t.date >= de && t.date <= ate), netAmount);
+  const seg = shiftDays(hoje, -((new Date(hoje + 'T12:00:00').getDay() + 6) % 7));
+  const semana = gasto(seg, hoje), semanaAnt = gasto(shiftDays(seg, -7), shiftDays(hoje, -7));
+  // Ganho = receitas + cargas de benefício (o gasto desses cartões também entra em "Gastos do mês").
+  const ganhoDe = m => soma(state.transactions.filter(t => t.type !== 'expense' && monthKeyOf(t.date) === m), t => t.amount)
+    + soma(state.cardLoads.filter(l => monthKeyOf(l.date) === m && isCargaCard(cardById(l.cardId))), l => l.amount);
+  const base = [1, 2, 3].map(n => addMonths(mes, -n)).filter(m => desp.some(t => monthKeyOf(t.date) === m));
+  const media = f => base.length ? soma(base, f) / base.length : 0;
+  const gastoMes = gasto(mes + '-01', hoje);
+  const ganhoMes = ganhoDe(mes);
+  // No começo do mês o ganho pode não ter entrado: vale o maior entre o lançado e a média.
+  const ganho = Math.max(ganhoMes, media(ganhoDe));
+  const restante = media(m => gasto(m + '-' + String(Number(dia) + 1).padStart(2, '0'), m + '-31'));
+  const previsto = gastoMes + restante;
+  const uso = ganho > 0 ? previsto / ganho : null;
+  const sinal = uso === null || !base.length ? 'sem-base' : uso > 1 ? 'fora' : uso > 0.95 ? 'atencao' : 'dentro';
+  const cats = [...new Set(desp.map(t => t.categoryId))].map(id => {
+    const g = (de, ate) => soma(desp.filter(t => t.categoryId === id && t.date >= de && t.date <= ate), netAmount);
+    const atual = g(mes + '-01', hoje), med = media(m => g(m + '-01', m + '-' + dia));
+    return { category: catById(id), atual, media: med, dif: atual - med };
+  }).filter(c => c.category && (c.atual || c.media)).sort((a, b) => b.dif - a.dif);
+  return { hoje, seg, mes, semana, semanaAnt, gastoMes, ganho, ganhoMes, ganhoEstimado: ganho > ganhoMes, previsto, uso, sinal, cats, base };
+}
+const SINAIS = {
+  dentro: ['🟢', 'Dentro do ganho'], atencao: ['🟡', 'Atenção: no limite'], fora: ['🔴', 'Fora do ganho'], 'sem-base': ['⚪', 'Sem histórico para projetar'],
+};
+const brDay = iso => iso.slice(8) + '/' + iso.slice(5, 7);
+const difMoney = v => (v > 0.005 ? '+' : v < -0.005 ? '−' : '') + fmtMoney(Math.abs(v));
+function onePageText(o = onePage()) {
+  const top = o.cats.filter(c => c.dif > 0).slice(0, 3);
+  return [
+    `One page financeiro · ${brDay(o.hoje)}`,
+    `Sinal: ${SINAIS[o.sinal].join(' ')}`,
+    `Semana (desde ${brDay(o.seg)}): ${fmtMoney(o.semana)} · ${difMoney(o.semana - o.semanaAnt)} contra a anterior`,
+    `Mês até hoje: ${fmtMoney(o.gastoMes)} · ganho ${fmtMoney(o.ganho)}${o.ganhoEstimado ? ' (média)' : ''}`,
+    o.base.length ? `Previsão de fechamento: ${fmtMoney(o.previsto)}` : '',
+    o.base.length && top.length ? `Acima da média: ${top.map(c => `${c.category.name} ${difMoney(c.dif)}`).join(' · ')}` : '',
+  ].filter(Boolean).join('\n');
+}
+function renderOnePage() {
+  const o = onePage(), [ic, txt] = SINAIS[o.sinal];
+  return `
+  <section class="view">
+    <div class="summary-card">
+      <div class="row"><span class="label">${brDay(o.hoje)} · ${monthLabel(o.mes)}</span></div>
+      <div class="row"><span class="value big">${ic} ${txt}</span></div>
+      <div class="divider"></div>
+      <div class="row"><span class="label">Gasto do mês até hoje</span><span class="value">${fmtMoney(o.gastoMes)}</span></div>
+      <div class="row"><span class="label">Previsão de fechamento</span><span class="value">${o.base.length ? fmtMoney(o.previsto) : '—'}</span></div>
+      <div class="row"><span class="label">Ganho do mês${o.ganhoEstimado ? ' (média, ainda não lançado todo)' : ''}</span><span class="value">${fmtMoney(o.ganho)}</span></div>
+      ${o.uso !== null && o.base.length ? `<div class="row"><span class="label">${o.previsto <= o.ganho ? 'Sobra prevista' : 'Falta prevista'}</span><span class="value">${fmtMoney(Math.abs(o.ganho - o.previsto))}</span></div>` : ''}
+    </div>
+
+    <div class="section-title">Semana contra a anterior</div>
+    <div class="card">
+      <div class="cat-row"><div class="top"><span class="name">Esta semana (${brDay(o.seg)} a ${brDay(o.hoje)})</span><span class="amount">${fmtMoney(o.semana)}</span></div></div>
+      <div class="cat-row"><div class="top"><span class="name">Anterior, mesmos dias</span><span class="amount">${fmtMoney(o.semanaAnt)}</span></div></div>
+      <div class="cat-row"><div class="top"><span class="name">Diferença</span><span class="amount" style="color:var(--${o.semana > o.semanaAnt ? 'expense' : 'income'})">${difMoney(o.semana - o.semanaAnt)}</span></div></div>
+    </div>
+
+    <div class="section-title">Por tipo de despesa, contra a média até o dia ${Number(o.hoje.slice(8))}</div>
+    <div class="card">
+      ${o.cats.length === 0 ? '<div class="hint">Nenhum gasto registrado.</div>' : o.cats.map(c => `
+        <div class="cat-row"><div class="top">
+          <span class="name">${c.category.icon} ${escapeHtml(c.category.name)}</span>
+          <span class="amount">${fmtMoney(c.atual)}${o.base.length ? ` · <span style="color:var(--${c.dif > 0 ? 'expense' : 'income'})">${difMoney(c.dif)}</span>` : ''}</span>
+        </div></div>`).join('')}
+    </div>
+    <div class="hint" style="margin:8px 4px">Média de ${o.base.length ? o.base.map(m => monthLabel(m).toLowerCase()).join(', ') : 'nenhum mês anterior'}. Previsão = gasto até hoje + o que costuma sair no resto do mês. Verde até 95% do ganho, amarelo até 100%. Ganho inclui as cargas de benefício. Compras no crédito contam na data da compra.</div>
+    <button class="btn" data-action="copy-onepage">Copiar resumo</button>
+    <button class="btn secondary" data-action="set-tab" data-tab="home" style="margin-top:10px">Voltar ao Início</button>
+  </section>`;
+}
+
 /* ===================== Rendering ===================== */
 const app = document.getElementById('app');
 
@@ -461,6 +547,7 @@ function render() {
   else if (state.tab === 'categorias') parts.push(renderCategorias());
   else if (state.tab === 'previsao') parts.push(renderPrevisao());
   else if (state.tab === 'conta') parts.push(renderConta());
+  else if (state.tab === 'onepage') parts.push(renderOnePage());
   parts.push(renderFab());
   parts.push(renderBottomNav());
   if (state.sheet) parts.push(renderSheet());
@@ -469,7 +556,7 @@ function render() {
 }
 
 function renderTopbar() {
-  const titles = { home: 'Início', lancamentos: 'Lançamentos', cartoes: 'Cartões', categorias: 'Categorias', previsao: 'Previsão', conta: 'Conta' };
+  const titles = { home: 'Início', lancamentos: 'Lançamentos', cartoes: 'Cartões', categorias: 'Categorias', previsao: 'Previsão', conta: 'Conta', onepage: 'One page' };
   const showMonth = state.tab === 'home' || state.tab === 'previsao' || (state.tab === 'lancamentos' && !state.lancAllMonths)
     || (state.tab === 'cartoes' && state.openCardId && isCargaCard(cardById(state.openCardId)));
   return `
@@ -522,6 +609,13 @@ function renderHome() {
       <div class="divider"></div>
       <div class="row"><span class="label">Receitas</span><span class="value">${fmtMoney(income)}</span></div>
       <div class="row"><span class="label">Saldo</span><span class="value">${fmtMoney(balance)}</span></div>
+    </div>
+    <div class="card" data-action="set-tab" data-tab="onepage" style="margin-top:12px;display:flex;justify-content:space-between;align-items:center;cursor:pointer">
+      <div>
+        <div style="font-weight:600">📄 One page da semana</div>
+        <div class="hint" style="margin-top:2px">Semana, mês e tipos de despesa contra a média</div>
+      </div>
+      <div style="font-weight:700">${SINAIS[onePage().sinal][0]} ›</div>
     </div>
     ${oldExpense > 0 ? `
     <div class="card" data-action="open-old-detail" style="margin-top:12px;display:flex;justify-content:space-between;align-items:center;cursor:pointer">
@@ -1220,6 +1314,11 @@ function onClick(e) {
       state.tab = el.dataset.tab;
       state.openCardId = null;
       render();
+      break;
+    case 'copy-onepage':
+      navigator.clipboard.writeText(onePageText())
+        .then(() => { el.textContent = 'Copiado ✓'; })
+        .catch(() => alert(onePageText()));
       break;
     case 'month-prev':
       state.month = addMonths(state.month, -1);
