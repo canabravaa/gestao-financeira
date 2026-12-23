@@ -607,7 +607,7 @@ function renderHome() {
     <div class="summary-card">
       <div class="row"><span class="label">Gastos do mês</span><span class="value big">${fmtMoney(expense)}</span></div>
       <div class="divider"></div>
-      <div class="row"><span class="label">Receitas</span><span class="value">${fmtMoney(income)}</span></div>
+      <div class="row" data-action="open-income-detail" style="cursor:pointer"><span class="label">Receitas ›</span><span class="value">${fmtMoney(income)}</span></div>
       <div class="row"><span class="label">Saldo</span><span class="value">${fmtMoney(balance)}</span></div>
     </div>
     <div class="card" data-action="set-tab" data-tab="onepage" style="margin-top:12px;display:flex;justify-content:space-between;align-items:center;cursor:pointer">
@@ -1076,6 +1076,17 @@ function oldDetailSheetBody() {
   `;
 }
 
+function incomeDetailSheetBody() {
+  const items = monthTransactions(state.month).filter(t => t.type !== 'expense');
+  const total = items.reduce((a, t) => a + t.amount, 0);
+  return `
+  <h2>Receitas</h2>
+  <div class="hint" style="margin-top:-8px;margin-bottom:14px">${monthLabel(state.month)} · ${fmtMoney(total)} ao todo</div>
+  ${items.length === 0 ? `<div class="hint">Nenhuma receita neste mês.</div>` : `<div class="tx-list">${items.map(renderTxRow).join('')}</div>`}
+  <button class="close-x" data-action="close-sheet" aria-label="Fechar">✕</button>
+  `;
+}
+
 /* ===================== Sheets (modals) ===================== */
 function renderSheet() {
   const s = state.sheet;
@@ -1086,6 +1097,7 @@ function renderSheet() {
   else if (s.type === 'forecast') body = forecastSheetBody(s.data);
   else if (s.type === 'import') body = importSheetBody(s.data);
   else if (s.type === 'old-detail') body = oldDetailSheetBody();
+  else if (s.type === 'income-detail') body = incomeDetailSheetBody();
   else if (s.type === 'category-detail') body = categoryDetailSheetBody(s.data);
   else if (s.type === 'previsao-category-detail') body = previsaoCategoryDetailSheetBody(s.data);
   else if (s.type === 'lanc-filter') body = lancFilterSheetBody();
@@ -1302,7 +1314,17 @@ function syncSheetInputs() {
   }
 }
 
+// Num duplo clique, o 1º clique abre a folha e o 2º cairia em cima dela
+// (normalmente no fundo escuro, fechando-a na hora). Ignoramos esse 2º clique.
+let sheetOpenedAt = 0;
 function onClick(e) {
+  if (e.detail > 1 && Date.now() - sheetOpenedAt < 600) return;
+  const before = state.sheet;
+  handleClick(e);
+  if (state.sheet && state.sheet !== before) sheetOpenedAt = Date.now();
+}
+
+function handleClick(e) {
   const el = e.target.closest('[data-action]');
   if (!el) return;
   syncSheetInputs();
@@ -1555,6 +1577,11 @@ function onClick(e) {
       break;
     case 'close-sheet-overlay':
       state.sheet = null;
+      render();
+      break;
+
+    case 'open-income-detail':
+      state.sheet = { type: 'income-detail', data: {} };
       render();
       break;
 
