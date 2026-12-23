@@ -447,7 +447,7 @@ function isIncomeForecast(f) {
   return (catById(f.categoryId) || {}).type === 'income';
 }
 function ehExtraordinario(desc) {
-  return /f[eé]rias|13\s*[ºo°]|d[eé]cimo|plr|b[oô]nus|rescis/i.test(desc || '');
+  return /f[eé]rias|13\s*(º|°|o\b|sal)|d[eé]cimo|plr|b[oô]nus|rescis/i.test(desc || '');
 }
 // Salário regular do último mês (antes de `mes`) em que houve salário.
 function salarioBase(mes) {
@@ -476,12 +476,25 @@ function incomeSummary(mes, hoje = todayISO()) {
     const c = catById(id) || { icon: '❓', name: '—', color: '#999' };
     return { categoryId: id, icon: c.icon, name: c.name, color: c.color };
   };
-  for (const f of previstos) soma(f.categoryId, daCategoria(f.categoryId), 'previsto', f.amount, ehExtraordinario(f.description));
-  for (const t of confirmados) soma(t.categoryId, daCategoria(t.categoryId), 'confirmado', t.amount, ehExtraordinario(t.description));
-  for (const card of state.cards.filter(isCargaCard)) {
+  const cargas = state.cards.filter(c => isCargaCard(c) && c.name);
+  // item ou lançamento que cita o cartão (na descrição ou na categoria) é a carga dele
+  const cartaoDe = x => {
+    const texto = ((x.description || '') + ' ' + ((catById(x.categoryId) || {}).name || '')).toLowerCase();
+    return cargas.find(c => texto.includes(c.name.toLowerCase()));
+  };
+  for (const f of previstos.filter(f => !cartaoDe(f))) soma(f.categoryId, daCategoria(f.categoryId), 'previsto', f.amount, ehExtraordinario(f.description));
+  for (const t of confirmados.filter(t => !cartaoDe(t))) soma(t.categoryId, daCategoria(t.categoryId), 'confirmado', t.amount, ehExtraordinario(t.description));
+  const automaticas = []; // previstas só pela carga mensal do cadastro, sem item próprio
+  const total_ = arr => arr.reduce((a, x) => a + x.amount, 0);
+  for (const card of cargas) {
     const info = { cardId: card.id, icon: '💳', name: 'Carga ' + card.name, color: card.color };
-    if (card.monthlyLoad) soma(card.id, info, 'previsto', card.monthlyLoad);
-    for (const l of state.cardLoads.filter(l => l.cardId === card.id && monthKeyOf(l.date) === mes && l.date <= hoje)) soma(card.id, info, 'confirmado', l.amount);
+    const manuais = previstos.filter(f => cartaoDe(f) === card);
+    const previsto = manuais.length ? total_(manuais) : (card.monthlyLoad || 0);
+    if (previsto) soma(card.id, info, 'previsto', previsto);
+    if (!manuais.length && card.monthlyLoad) automaticas.push(card);
+    const doCartao = state.cardLoads.filter(l => l.cardId === card.id && monthKeyOf(l.date) === mes && l.date <= hoje);
+    const recebido = doCartao.length ? total_(doCartao) : total_(confirmados.filter(t => cartaoDe(t) === card));
+    if (recebido) soma(card.id, info, 'confirmado', recebido);
   }
   const rows = [...linhas.values()]
     // férias não "quitam" o salário pendente: cada balde abate só o seu previsto
@@ -489,7 +502,7 @@ function incomeSummary(mes, hoje = todayISO()) {
     .sort((a, b) => (b.previsto || b.confirmado) - (a.previsto || a.confirmado));
   const total = k => Math.round(rows.reduce((a, r) => a + r[k], 0) * 100) / 100;
   const previsto = total('previsto'), confirmado = total('confirmado'), aConfirmar = total('aConfirmar');
-  return { rows, itens, previsto, confirmado, aConfirmar, esperado: confirmado + aConfirmar,
+  return { rows, itens, automaticas, previsto, confirmado, aConfirmar, esperado: confirmado + aConfirmar,
     estimadoDe: !itens.length && base.itens.length ? base.mes : null };
 }
 
@@ -1015,9 +1028,17 @@ function renderPrevisaoReceitas(toggle) {
     </div>
 
     <div class="section-title">Receitas previstas</div>
-    ${itens.length === 0
+    ${itens.length === 0 && r.automaticas.length === 0
       ? `<div class="hint" style="margin:0 4px">Nenhuma cadastrada neste mês.</div>`
-      : `<div class="tx-list">${itens.map(renderForecastRow).join('')}</div>`}
+      : `<div class="tx-list">${itens.map(renderForecastRow).join('')}${r.automaticas.map(c => `
+        <div class="tx-row" data-action="edit-card" data-id="${c.id}">
+          <div class="tx-icon" style="background:${c.color}22">💳</div>
+          <div class="tx-mid">
+            <div class="tx-desc">Carga ${escapeHtml(c.name)}</div>
+            <div class="tx-sub">Carga mensal do cadastro do cartão</div>
+          </div>
+          <div class="tx-amount income">${fmtMoney(c.monthlyLoad)}</div>
+        </div>`).join('')}</div>`}
     <button class="btn secondary" data-action="open-add-forecast" data-type="income" style="margin-top:14px">+ Nova receita prevista</button>
 
     <div class="section-title">Receitas confirmadas</div>
