@@ -147,15 +147,19 @@ function syncInstallments() {
 // baseline do mês passado, mas pode ser ajustado dali pra frente sem mexer
 // nos outros meses.
 function ensureMonthForecasts(monthKey) {
-  if (state.forecasts.some(f => f.month === monthKey)) return;
-  const priorMonths = [...new Set(state.forecasts.map(f => f.month))].filter(m => m < monthKey).sort();
-  if (priorMonths.length === 0) return;
-  const sourceMonth = priorMonths[priorMonths.length - 1];
-  const toCopy = state.forecasts.filter(f => f.month === sourceMonth);
-  for (const f of toCopy) {
-    state.forecasts.push({ id: uid(), description: f.description, amount: f.amount, categoryId: f.categoryId, dueDay: f.dueDay, month: monthKey });
+  let copiou = false;
+  for (const receita of [false, true]) {
+    const lado = state.forecasts.filter(f => isIncomeForecast(f) === receita);
+    if (lado.some(f => f.month === monthKey)) continue;
+    const sourceMonth = lado.map(f => f.month).filter(m => m < monthKey).sort().pop();
+    if (!sourceMonth) continue;
+    // receita extraordinária (férias, 13º...) não se repete no mês seguinte
+    for (const f of lado.filter(f => f.month === sourceMonth && !(receita && ehExtraordinario(f.description)))) {
+      state.forecasts.push({ id: uid(), description: f.description, amount: f.amount, categoryId: f.categoryId, dueDay: f.dueDay, month: monthKey });
+      copiou = true;
+    }
   }
-  persist();
+  if (copiou) persist();
 }
 function persistLocalOnly() {
   save(KEYS.categories, state.categories);
@@ -438,6 +442,57 @@ function cardInvoices(cardId, count = 6) {
   }));
 }
 
+// ---------- Receitas: previsto x confirmado ----------
+function isIncomeForecast(f) {
+  return (catById(f.categoryId) || {}).type === 'income';
+}
+function ehExtraordinario(desc) {
+  return /f[eé]rias|13\s*[ºo°]|d[eé]cimo|plr|b[oô]nus|rescis/i.test(desc || '');
+}
+// Salário regular do último mês (antes de `mes`) em que houve salário.
+function salarioBase(mes) {
+  const salarios = state.transactions.filter(t => t.type !== 'expense'
+    && /sal[aá]rio/i.test((catById(t.categoryId) || {}).name || '') && !ehExtraordinario(t.description));
+  const base = salarios.map(t => monthKeyOf(t.date)).filter(m => m < mes).sort().pop() || null;
+  return { mes: base, itens: salarios.filter(t => monthKeyOf(t.date) === base) };
+}
+// Confirmado = lançado com data até hoje. Cargas de benefício também são ganho
+// (o gasto desses cartões entra em "Gastos do mês"); o previsto delas é a carga
+// mensal do cadastro. Sem receita prevista no mês, estima pelo salário base.
+function incomeSummary(mes, hoje = todayISO()) {
+  ensureMonthForecasts(mes);
+  const itens = state.forecasts.filter(f => f.month === mes && isIncomeForecast(f));
+  const base = itens.length ? null : salarioBase(mes);
+  const previstos = itens.length ? itens : base.itens;
+  const confirmados = state.transactions.filter(t => t.type !== 'expense' && monthKeyOf(t.date) === mes && t.date <= hoje);
+  const linhas = new Map();
+  const soma = (key, info, campo, valor, extra) => {
+    if (!linhas.has(key)) linhas.set(key, { ...info, previsto: 0, confirmado: 0, baldes: [{ p: 0, c: 0 }, { p: 0, c: 0 }] });
+    const l = linhas.get(key);
+    l[campo] += valor;
+    l.baldes[extra ? 1 : 0][campo === 'previsto' ? 'p' : 'c'] += valor;
+  };
+  const daCategoria = id => {
+    const c = catById(id) || { icon: '❓', name: '—', color: '#999' };
+    return { categoryId: id, icon: c.icon, name: c.name, color: c.color };
+  };
+  for (const f of previstos) soma(f.categoryId, daCategoria(f.categoryId), 'previsto', f.amount, ehExtraordinario(f.description));
+  for (const t of confirmados) soma(t.categoryId, daCategoria(t.categoryId), 'confirmado', t.amount, ehExtraordinario(t.description));
+  for (const card of state.cards.filter(isCargaCard)) {
+    const info = { cardId: card.id, icon: '💳', name: 'Carga ' + card.name, color: card.color };
+    if (card.monthlyLoad) soma(card.id, info, 'previsto', card.monthlyLoad);
+    for (const l of state.cardLoads.filter(l => l.cardId === card.id && monthKeyOf(l.date) === mes && l.date <= hoje)) soma(card.id, info, 'confirmado', l.amount);
+  }
+  const rows = [...linhas.values()]
+    // férias não "quitam" o salário pendente: cada balde abate só o seu previsto
+    .map(l => ({ ...l, aConfirmar: l.baldes.reduce((a, b) => a + Math.max(0, b.p - b.c), 0) }))
+    .sort((a, b) => (b.previsto || b.confirmado) - (a.previsto || a.confirmado));
+  const total = k => Math.round(rows.reduce((a, r) => a + r[k], 0) * 100) / 100;
+  const previsto = total('previsto'), confirmado = total('confirmado'), aConfirmar = total('aConfirmar');
+  return { rows, itens, previsto, confirmado, aConfirmar, esperado: confirmado + aConfirmar,
+    estimadoDe: !itens.length && base.itens.length ? base.mes : null };
+}
+
 // ---------- One page da semana ----------
 // Fotografia do dia: semana (segunda até hoje) contra os mesmos dias da semana
 // anterior, e mês até hoje contra a média dos 3 meses anteriores no mesmo dia.
@@ -456,22 +511,9 @@ function onePage(hoje = todayISO()) {
   const base = [1, 2, 3].map(n => addMonths(mes, -n)).filter(m => desp.some(t => monthKeyOf(t.date) === m));
   const media = f => base.length ? soma(base, f) / base.length : 0;
   const gastoMes = gasto(mes + '-01', hoje);
-  // Ganho = salário do mês + o que mais já entrou até hoje (outras receitas e cargas de
-  // benefício, pois o gasto desses cartões também entra em "Gastos do mês"). Nada de média:
-  // enquanto o salário não entrou todo, vale o pago no último mês em que houve salário.
-  // Férias, 13º, PLR, bônus e rescisão não se repetem, então ficam fora dessa base.
-  const receitas = state.transactions.filter(t => t.type !== 'expense');
-  const ehSalario = t => /sal[aá]rio/i.test((catById(t.categoryId) || {}).name || '')
-    && !/f[eé]rias|13\s*[ºo°]|d[eé]cimo|plr|b[oô]nus|rescis/i.test(t.description || '');
-  const salarios = receitas.filter(ehSalario);
-  const baseSalarioMes = salarios.map(t => monthKeyOf(t.date)).filter(m => m < mes).sort().pop() || null;
-  const salarioBase = soma(salarios.filter(t => monthKeyOf(t.date) === baseSalarioMes), t => t.amount);
-  const ateHoje = x => x.date >= mes + '-01' && x.date <= hoje;
-  const salarioMes = soma(salarios.filter(ateHoje), t => t.amount);
-  const outrosGanhos = soma(receitas.filter(t => ateHoje(t) && !ehSalario(t)), t => t.amount)
-    + soma(state.cardLoads.filter(l => ateHoje(l) && isCargaCard(cardById(l.cardId))), l => l.amount);
-  const ganhoEstimado = salarioBase > salarioMes;
-  const ganho = Math.max(salarioMes, salarioBase) + outrosGanhos;
+  // Ganho = receita já confirmada + o que ainda falta da receita prevista (aba Previsão).
+  const receita = incomeSummary(mes, hoje);
+  const ganho = receita.esperado;
   const restante = media(m => gasto(m + '-' + String(Number(dia) + 1).padStart(2, '0'), m + '-31'));
   const previsto = gastoMes + restante;
   const uso = ganho > 0 ? previsto / ganho : null;
@@ -481,7 +523,7 @@ function onePage(hoje = todayISO()) {
     const atual = g(mes + '-01', hoje), med = media(m => g(m + '-01', m + '-' + dia));
     return { category: catById(id), atual, media: med, dif: atual - med };
   }).filter(c => c.category && (c.atual || c.media)).sort((a, b) => b.dif - a.dif);
-  return { hoje, seg, mes, semana, semanaAnt, gastoMes, ganho, ganhoEstimado, salarioMes, salarioBase, baseSalarioMes, outrosGanhos, previsto, uso, sinal, cats, base };
+  return { hoje, seg, mes, semana, semanaAnt, gastoMes, ganho, receita, previsto, uso, sinal, cats, base };
 }
 const SINAIS = {
   dentro: ['🟢', 'Dentro do ganho'], atencao: ['🟡', 'Atenção: no limite'], fora: ['🔴', 'Fora do ganho'], 'sem-base': ['⚪', 'Sem histórico para projetar'],
@@ -494,7 +536,7 @@ function onePageText(o = onePage()) {
     `One page financeiro · ${brDay(o.hoje)}`,
     `Sinal: ${SINAIS[o.sinal].join(' ')}`,
     `Semana (desde ${brDay(o.seg)}): ${fmtMoney(o.semana)} · ${difMoney(o.semana - o.semanaAnt)} contra a anterior`,
-    `Mês até hoje: ${fmtMoney(o.gastoMes)} · ganho ${fmtMoney(o.ganho)}${o.ganhoEstimado ? ' (salário estimado)' : ''}`,
+    `Mês até hoje: ${fmtMoney(o.gastoMes)} · ganho ${fmtMoney(o.ganho)}${o.receita.aConfirmar ? ` (${fmtMoney(o.receita.aConfirmar)} a confirmar)` : ''}`,
     o.base.length ? `Previsão de fechamento: ${fmtMoney(o.previsto)}` : '',
     o.base.length && top.length ? `Acima da média: ${top.map(c => `${c.category.name} ${difMoney(c.dif)}`).join(' · ')}` : '',
   ].filter(Boolean).join('\n');
@@ -509,7 +551,9 @@ function renderOnePage() {
       <div class="divider"></div>
       <div class="row"><span class="label">Gasto do mês até hoje</span><span class="value">${fmtMoney(o.gastoMes)}</span></div>
       <div class="row"><span class="label">Previsão de fechamento</span><span class="value">${o.base.length ? fmtMoney(o.previsto) : '—'}</span></div>
-      <div class="row"><span class="label">Ganho do mês${o.ganhoEstimado ? ' (salário estimado)' : ''}</span><span class="value">${fmtMoney(o.ganho)}</span></div>
+      <div class="row"><span class="label">Ganho do mês</span><span class="value">${fmtMoney(o.ganho)}</span></div>
+      <div class="row"><span class="label">· confirmado</span><span class="value">${fmtMoney(o.receita.confirmado)}</span></div>
+      <div class="row"><span class="label">· a confirmar</span><span class="value">${fmtMoney(o.receita.aConfirmar)}</span></div>
       ${o.uso !== null && o.base.length ? `<div class="row"><span class="label">${o.previsto <= o.ganho ? 'Sobra prevista' : 'Falta prevista'}</span><span class="value">${fmtMoney(Math.abs(o.ganho - o.previsto))}</span></div>` : ''}
     </div>
 
@@ -528,7 +572,7 @@ function renderOnePage() {
           <span class="amount">${fmtMoney(c.atual)}${o.base.length ? ` · <span style="color:var(--${c.dif > 0 ? 'expense' : 'income'})">${difMoney(c.dif)}</span>` : ''}</span>
         </div></div>`).join('')}
     </div>
-    <div class="hint" style="margin:8px 4px">Média de ${o.base.length ? o.base.map(m => monthLabel(m).toLowerCase()).join(', ') : 'nenhum mês anterior'}. Previsão = gasto até hoje + o que costuma sair no resto do mês. Verde até 95% do ganho, amarelo até 100%. Ganho = ${o.ganhoEstimado ? `salário de ${monthLabel(o.baseSalarioMes).toLowerCase()} (${fmtMoney(o.salarioBase)})` : `salário já recebido (${fmtMoney(o.salarioMes)})`} + demais entradas até hoje (${fmtMoney(o.outrosGanhos)}), com as cargas de benefício. Compras no crédito contam na data da compra.</div>
+    <div class="hint" style="margin:8px 4px">Média de ${o.base.length ? o.base.map(m => monthLabel(m).toLowerCase()).join(', ') : 'nenhum mês anterior'}. Previsão = gasto até hoje + o que costuma sair no resto do mês. Verde até 95% do ganho, amarelo até 100%. Ganho = receita confirmada + o que falta da receita prevista na aba Previsão, com as cargas de benefício.${o.receita.estimadoDe ? ` Sem receita prevista neste mês: usando o salário de ${monthLabel(o.receita.estimadoDe).toLowerCase()}.` : ''} Compras no crédito contam na data da compra.</div>
     <button class="btn" data-action="copy-onepage">Copiar resumo</button>
     <button class="btn secondary" data-action="set-tab" data-tab="home" style="margin-top:10px">Voltar ao Início</button>
   </section>`;
@@ -876,7 +920,13 @@ function renderCategorias() {
 
 function renderPrevisao() {
   ensureMonthForecasts(state.month);
-  const monthForecasts = state.forecasts.filter(f => f.month === state.month);
+  const toggle = `
+    <div class="toggle-2" style="margin-bottom:12px">
+      <button type="button" class="${state.prevView === 'receitas' ? '' : 'active'}" data-action="prev-view" data-val="despesas">Despesas</button>
+      <button type="button" class="${state.prevView === 'receitas' ? 'active income' : ''}" data-action="prev-view" data-val="receitas">Receitas</button>
+    </div>`;
+  if (state.prevView === 'receitas') return renderPrevisaoReceitas(toggle);
+  const monthForecasts = state.forecasts.filter(f => f.month === state.month && !isIncomeForecast(f));
   const totalPrevisto = monthForecasts.reduce((a, f) => a + f.amount, 0);
   const totalRealizado = monthTotals(state.month).expense;
 
@@ -898,6 +948,7 @@ function renderPrevisao() {
 
   return `
   <section class="view">
+    ${toggle}
     <div class="summary-card">
       <div class="row"><span class="label">Previsto</span><span class="value big">${fmtMoney(totalPrevisto)}</span></div>
       <div class="divider"></div>
@@ -930,6 +981,52 @@ function renderPrevisao() {
   </section>`;
 }
 
+function renderPrevisaoReceitas(toggle) {
+  const r = incomeSummary(state.month);
+  const itens = r.itens.slice().sort((a, b) => (a.dueDay || 99) - (b.dueDay || 99));
+  const recebidas = monthTransactions(state.month).filter(t => t.type !== 'expense' && t.date <= todayISO());
+  return `
+  <section class="view">
+    ${toggle}
+    <div class="summary-card">
+      <div class="row"><span class="label">Receita prevista</span><span class="value big">${fmtMoney(r.previsto)}</span></div>
+      <div class="divider"></div>
+      <div class="row"><span class="label">Confirmada</span><span class="value">${fmtMoney(r.confirmado)}</span></div>
+      <div class="row"><span class="label">A confirmar</span><span class="value">${fmtMoney(r.aConfirmar)}</span></div>
+      <div class="row"><span class="label">Ganho esperado no mês</span><span class="value">${fmtMoney(r.esperado)}</span></div>
+    </div>
+    ${r.estimadoDe ? `
+    <div class="hint" style="margin:8px 4px">Estimativa automática pelo salário de ${monthLabel(r.estimadoDe).toLowerCase()}. Salve como previsão para poder ajustar.</div>
+    <button class="btn" data-action="use-salary-forecast">Salvar como receita prevista</button>` : ''}
+
+    <div class="section-title">Previsto x confirmado</div>
+    <div class="card">
+      ${r.rows.length === 0 ? `<div class="hint">Nenhuma receita prevista ou confirmada neste mês.</div>` : r.rows.map(l => {
+        const pct = l.previsto > 0 ? Math.min(100, (l.confirmado / l.previsto) * 100) : (l.confirmado > 0 ? 100 : 0);
+        return `
+        <div class="cat-row" ${l.categoryId ? `style="cursor:pointer" data-action="open-previsao-category-detail" data-cat-id="${l.categoryId}"` : ''}>
+          <div class="top">
+            <span class="name">${l.icon} ${escapeHtml(l.name)}</span>
+            <span class="amount">${fmtMoney(l.confirmado)} / ${fmtMoney(l.previsto)}</span>
+          </div>
+          <div class="bar-track"><div class="bar-fill" style="width:${pct}%;background:var(--income)"></div></div>
+        </div>`;
+      }).join('')}
+    </div>
+
+    <div class="section-title">Receitas previstas</div>
+    ${itens.length === 0
+      ? `<div class="hint" style="margin:0 4px">Nenhuma cadastrada neste mês.</div>`
+      : `<div class="tx-list">${itens.map(renderForecastRow).join('')}</div>`}
+    <button class="btn secondary" data-action="open-add-forecast" data-type="income" style="margin-top:14px">+ Nova receita prevista</button>
+
+    <div class="section-title">Receitas confirmadas</div>
+    ${recebidas.length === 0
+      ? `<div class="hint" style="margin:0 4px">Nada recebido até agora.</div>`
+      : `<div class="tx-list">${recebidas.map(renderTxRow).join('')}</div>`}
+  </section>`;
+}
+
 function renderForecastRow(f) {
   const cat = catById(f.categoryId) || { icon: '❓', color: '#999', name: '—' };
   return `
@@ -939,22 +1036,25 @@ function renderForecastRow(f) {
       <div class="tx-desc">${escapeHtml(f.description || cat.name)}</div>
       <div class="tx-sub">${f.dueDay ? `Todo dia ${f.dueDay} · ` : ''}${escapeHtml(cat.name)}</div>
     </div>
-    <div class="tx-amount expense">${fmtMoney(f.amount)}</div>
+    <div class="tx-amount ${cat.type === 'income' ? 'income' : 'expense'}">${fmtMoney(f.amount)}</div>
   </div>`;
 }
 
 function forecastSheetBody(d) {
   const isEdit = !!d.id;
-  const cats = state.categories.filter(c => c.type === 'expense');
+  const tipo = d.kind || (catById(d.categoryId) || {}).type || 'expense';
+  const receita = tipo === 'income';
+  const cats = state.categories.filter(c => c.type === tipo);
+  const nome = receita ? 'receita prevista' : 'conta prevista';
   return `
-  <h2>${isEdit ? 'Editar conta prevista' : 'Nova conta prevista'}</h2>
+  <h2>${isEdit ? 'Editar ' + nome : 'Nova ' + nome}</h2>
   <div class="field">
     <label>Valor esperado</label>
     <input class="amount-input" id="f-amount" type="text" inputmode="numeric" placeholder="0,00" value="${toMaskedAmount(d.amount)}">
   </div>
   <div class="field">
     <label>Descrição</label>
-    <input id="f-desc" type="text" placeholder="Ex: Aluguel" value="${escapeHtml(d.description || '')}">
+    <input id="f-desc" type="text" placeholder="${receita ? 'Ex: Salário' : 'Ex: Aluguel'}" value="${escapeHtml(d.description || '')}">
   </div>
   <div class="field">
     <label>Categoria</label>
@@ -963,7 +1063,7 @@ function forecastSheetBody(d) {
     </div>
   </div>
   <div class="field">
-    <label>Dia do vencimento (opcional)</label>
+    <label>Dia do ${receita ? 'recebimento' : 'vencimento'} (opcional)</label>
     <input id="f-dueday" type="number" min="1" max="31" placeholder="Ex: 10" value="${d.dueDay || ''}">
   </div>
   <button class="btn" data-action="save-forecast">Salvar</button>
@@ -1061,15 +1161,16 @@ function previsaoCategoryDetailSheetBody(d) {
   const cat = catById(d.categoryId);
   if (!cat) return `<h2>Categoria</h2><div class="hint">Categoria não encontrada.</div><button class="close-x" data-action="close-sheet" aria-label="Fechar">✕</button>`;
   const forecastItems = state.forecasts.filter(f => f.categoryId === d.categoryId && f.month === state.month);
-  const realizadoItems = monthTransactions(state.month).filter(t => t.type === 'expense' && t.categoryId === d.categoryId);
+  const receita = cat.type === 'income';
+  const realizadoItems = monthTransactions(state.month).filter(t => t.type === cat.type && t.categoryId === d.categoryId && (!receita || t.date <= todayISO()));
   const totalPrevisto = forecastItems.reduce((a, f) => a + f.amount, 0);
   const totalRealizado = realizadoItems.reduce((a, t) => a + netAmount(t), 0);
   return `
   <h2>${cat.icon} ${escapeHtml(cat.name)}</h2>
-  <div class="hint" style="margin-top:-8px;margin-bottom:14px">${monthLabel(state.month)} · Realizado ${fmtMoney(totalRealizado)} / Previsto ${fmtMoney(totalPrevisto)}</div>
+  <div class="hint" style="margin-top:-8px;margin-bottom:14px">${monthLabel(state.month)} · ${receita ? 'Confirmado' : 'Realizado'} ${fmtMoney(totalRealizado)} / Previsto ${fmtMoney(totalPrevisto)}</div>
   <div class="section-title" style="margin-top:0">Previsto</div>
-  ${forecastItems.length === 0 ? `<div class="hint">Nenhuma conta prevista nesta categoria.</div>` : `<div class="tx-list">${forecastItems.map(renderForecastRow).join('')}</div>`}
-  <div class="section-title">Realizado</div>
+  ${forecastItems.length === 0 ? `<div class="hint">${receita ? 'Nenhuma receita prevista' : 'Nenhuma conta prevista'} nesta categoria.</div>` : `<div class="tx-list">${forecastItems.map(renderForecastRow).join('')}</div>`}
+  <div class="section-title">${receita ? 'Confirmado' : 'Realizado'}</div>
   ${realizadoItems.length === 0 ? `<div class="hint">Nenhum lançamento nesta categoria neste mês.</div>` : `<div class="tx-list">${realizadoItems.map(renderTxRow).join('')}</div>`}
   <button class="close-x" data-action="close-sheet" aria-label="Fechar">✕</button>
   `;
@@ -1626,8 +1727,21 @@ function handleClick(e) {
       render();
       break;
 
+    case 'prev-view':
+      state.prevView = el.dataset.val;
+      render();
+      break;
+    case 'use-salary-forecast': {
+      for (const t of salarioBase(state.month).itens) {
+        state.forecasts.push({ id: uid(), description: t.description, amount: t.amount, categoryId: t.categoryId,
+          dueDay: Number(t.date.slice(8)), month: state.month });
+      }
+      persist();
+      render();
+      break;
+    }
     case 'open-add-forecast':
-      state.sheet = { type: 'forecast', data: {} };
+      state.sheet = { type: 'forecast', data: { kind: el.dataset.type || 'expense' } };
       render();
       break;
     case 'edit-forecast': {
@@ -1651,7 +1765,7 @@ function handleClick(e) {
       break;
     }
     case 'delete-forecast':
-      if (confirm('Excluir esta despesa prevista?')) {
+      if (confirm('Excluir este item previsto?')) {
         state.forecasts = state.forecasts.filter(x => x.id !== el.dataset.id);
         persist();
         state.sheet = null;
