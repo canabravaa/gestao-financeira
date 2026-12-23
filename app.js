@@ -528,15 +528,16 @@ function onePage(hoje = todayISO()) {
   const receita = incomeSummary(mes, hoje);
   const ganho = receita.esperado;
   const restante = media(m => gasto(m + '-' + String(Number(dia) + 1).padStart(2, '0'), m + '-31'));
-  const previsto = gastoMes + restante;
-  const uso = ganho > 0 ? previsto / ganho : null;
+  const estimativa = gastoMes + restante;
+  const planejado = soma(state.forecasts.filter(f => f.month === mes && !isIncomeForecast(f) && !isOldCategory(f.categoryId)), f => f.amount);
+  const uso = ganho > 0 ? estimativa / ganho : null;
   const sinal = uso === null || !base.length ? 'sem-base' : uso > 1 ? 'fora' : uso > 0.95 ? 'atencao' : 'dentro';
   const cats = [...new Set(desp.map(t => t.categoryId))].map(id => {
     const g = (de, ate) => soma(desp.filter(t => t.categoryId === id && t.date >= de && t.date <= ate), netAmount);
     const atual = g(mes + '-01', hoje), med = media(m => g(m + '-01', m + '-' + dia));
     return { category: catById(id), atual, media: med, dif: atual - med };
   }).filter(c => c.category && (c.atual || c.media)).sort((a, b) => b.dif - a.dif);
-  return { hoje, seg, mes, semana, semanaAnt, gastoMes, ganho, receita, previsto, uso, sinal, cats, base };
+  return { hoje, seg, mes, semana, semanaAnt, gastoMes, ganho, receita, planejado, estimativa, uso, sinal, cats, base };
 }
 const SINAIS = {
   dentro: ['🟢', 'Dentro do ganho'], atencao: ['🟡', 'Atenção: no limite'], fora: ['🔴', 'Fora do ganho'], 'sem-base': ['⚪', 'Sem histórico para projetar'],
@@ -550,7 +551,8 @@ function onePageText(o = onePage()) {
     `Sinal: ${SINAIS[o.sinal].join(' ')}`,
     `Semana (desde ${brDay(o.seg)}): ${fmtMoney(o.semana)} · ${difMoney(o.semana - o.semanaAnt)} contra a anterior`,
     `Mês até hoje: ${fmtMoney(o.gastoMes)} · ganho ${fmtMoney(o.ganho)}${o.receita.aConfirmar ? ` (${fmtMoney(o.receita.aConfirmar)} a confirmar)` : ''}`,
-    o.base.length ? `Previsão de fechamento: ${fmtMoney(o.previsto)}` : '',
+    o.planejado ? `Previsão do mês: ${fmtMoney(o.planejado)}` : '',
+    o.base.length ? `Estimativa do mês: ${fmtMoney(o.estimativa)}${o.planejado ? ` (${difMoney(o.estimativa - o.planejado)} contra a previsão)` : ''}` : '',
     o.base.length && top.length ? `Acima da média: ${top.map(c => `${c.category.name} ${difMoney(c.dif)}`).join(' · ')}` : '',
   ].filter(Boolean).join('\n');
 }
@@ -563,11 +565,13 @@ function renderOnePage() {
       <div class="row"><span class="value big">${ic} ${txt}</span></div>
       <div class="divider"></div>
       <div class="row"><span class="label">Gasto do mês até hoje</span><span class="value">${fmtMoney(o.gastoMes)}</span></div>
-      <div class="row"><span class="label">Previsão de fechamento</span><span class="value">${o.base.length ? fmtMoney(o.previsto) : '—'}</span></div>
+      <div class="row"><span class="label">Previsão do mês</span><span class="value">${o.planejado ? fmtMoney(o.planejado) : '—'}</span></div>
+      <div class="row"><span class="label">Estimativa do mês</span><span class="value">${o.base.length ? fmtMoney(o.estimativa) : '—'}</span></div>
+      ${o.planejado && o.base.length ? `<div class="row"><span class="label">· ${o.estimativa > o.planejado ? 'acima' : 'abaixo'} da previsão</span><span class="value">${fmtMoney(Math.abs(o.estimativa - o.planejado))}</span></div>` : ''}
       <div class="row"><span class="label">Ganho do mês</span><span class="value">${fmtMoney(o.ganho)}</span></div>
       <div class="row"><span class="label">· confirmado</span><span class="value">${fmtMoney(o.receita.confirmado)}</span></div>
       <div class="row"><span class="label">· a confirmar</span><span class="value">${fmtMoney(o.receita.aConfirmar)}</span></div>
-      ${o.uso !== null && o.base.length ? `<div class="row"><span class="label">${o.previsto <= o.ganho ? 'Sobra prevista' : 'Falta prevista'}</span><span class="value">${fmtMoney(Math.abs(o.ganho - o.previsto))}</span></div>` : ''}
+      ${o.uso !== null && o.base.length ? `<div class="row"><span class="label">${o.estimativa <= o.ganho ? 'Sobra estimada' : 'Falta estimada'}</span><span class="value">${fmtMoney(Math.abs(o.ganho - o.estimativa))}</span></div>` : ''}
     </div>
 
     <div class="section-title">Semana contra a anterior</div>
@@ -585,7 +589,7 @@ function renderOnePage() {
           <span class="amount">${fmtMoney(c.atual)}${o.base.length ? ` · <span style="color:var(--${c.dif > 0 ? 'expense' : 'income'})">${difMoney(c.dif)}</span>` : ''}</span>
         </div></div>`).join('')}
     </div>
-    <div class="hint" style="margin:8px 4px">Média de ${o.base.length ? o.base.map(m => monthLabel(m).toLowerCase()).join(', ') : 'nenhum mês anterior'}. Previsão = gasto até hoje + o que costuma sair no resto do mês. Verde até 95% do ganho, amarelo até 100%. Ganho = receita confirmada + o que falta da receita prevista na aba Previsão, com as cargas de benefício.${o.receita.estimadoDe ? ` Sem receita prevista neste mês: usando o salário de ${monthLabel(o.receita.estimadoDe).toLowerCase()}.` : ''} Compras no crédito contam na data da compra.</div>
+    <div class="hint" style="margin:8px 4px">Média de ${o.base.length ? o.base.map(m => monthLabel(m).toLowerCase()).join(', ') : 'nenhum mês anterior'}. Previsão = despesas cadastradas na aba Previsão. Estimativa = gasto até hoje + o que costuma sair no resto do mês. O sinal compara a estimativa com o ganho: verde até 95%, amarelo até 100%. Ganho = receita confirmada + o que falta da receita prevista na aba Previsão, com as cargas de benefício.${o.receita.estimadoDe ? ` Sem receita prevista neste mês: usando o salário de ${monthLabel(o.receita.estimadoDe).toLowerCase()}.` : ''} Compras no crédito contam na data da compra.</div>
     <button class="btn" data-action="copy-onepage">Copiar resumo</button>
     <button class="btn secondary" data-action="set-tab" data-tab="home" style="margin-top:10px">Voltar ao Início</button>
   </section>`;
